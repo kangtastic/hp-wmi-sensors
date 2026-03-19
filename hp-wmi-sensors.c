@@ -23,10 +23,12 @@
 
 #include <linux/acpi.h>
 #include <linux/debugfs.h>
+#include <linux/dmi.h>
 #include <linux/hwmon.h>
 #include <linux/jiffies.h>
 #include <linux/mutex.h>
 #include <linux/nls.h>
+#include <linux/unaligned.h>
 #include <linux/units.h>
 #include <linux/wmi.h>
 
@@ -35,6 +37,24 @@
 #define HP_WMI_EVENT_GUID		"95F24279-4D7B-4334-9387-ACCDC67EF61C"
 #define HP_WMI_NUMERIC_SENSOR_GUID	"8F1F6435-9F42-42C8-BADC-0E9424F20C9A"
 #define HP_WMI_PLATFORM_EVENTS_GUID	"41227C2D-80E1-423F-8B8E-87E32755A0EB"
+#define HP_OMEN_HWM_GUID		"5FB7F034-2C63-45E9-BE91-3D44E2C707E4"
+#define HP_OMEN_GAMING_GUID		"2D114B49-2DFB-4130-B8FE-4A3C09E75133"
+#define HP_OMEN_BOARD_ID_8C58		"8C58"
+#define HP_OMEN_HWM_INSTANCE		0
+#define HP_OMEN_HWM_MAGIC		0x55434553
+#define HP_OMEN_HWM_REPLY_MAGIC		0x4C494146
+
+#define HP_OMEN_HWM_QUERY_READ		1
+#define HP_OMEN_HWM_QUERY_WRITE		1
+#define HP_OMEN_HWM_COMD_GAMING		0x00020008
+#define HP_OMEN_HWM_COMD_WRITE		0x00020002
+
+#define HP_OMEN_HWM_CMD_PROFILE		0x1A
+#define HP_OMEN_HWM_CMD_GTPS		0x4C
+#define HP_OMEN_HWM_DSZI_DWORD		0x04
+#define HP_OMEN_HWM_DSZI_CMDT_4C		0x80
+
+#define HP_OMEN_REPLY_DATA_MAX		128
 
 /* Patterns for recognizing sensors and matching events to channels. */
 
@@ -394,9 +414,143 @@ struct hp_wmi_sensors {
 	u8 channel_count[hwmon_max];
 	bool has_intrusion;
 	bool intrusion;
+	bool omen_8c58;
+	int omen_last_err;
+	u32 omen_last_retc;
+	u32 omen_last_query_type;
+	u32 omen_last_comd;
+	u32 omen_last_cmdt;
+	u8 omen_last_reply[HP_OMEN_REPLY_DATA_MAX];
+	u32 omen_last_reply_len;
+	u8 omen_last_payload[16];
+	u32 omen_last_payload_len;
 
 	struct mutex lock;	/* Lock polling WMI and driver state changes. */
 };
+
+enum hp_wmi_probe_kind {
+	HP_WMI_PROBE_NUMERIC = 0,
+	HP_WMI_PROBE_OMEN_FALLBACK = 1,
+};
+
+static const enum hp_wmi_probe_kind hp_wmi_probe_numeric =
+	HP_WMI_PROBE_NUMERIC;
+static const enum hp_wmi_probe_kind hp_wmi_probe_omen_fallback =
+	HP_WMI_PROBE_OMEN_FALLBACK;
+
+static int hp_omen_hwmc_call(struct hp_wmi_sensors *state, u32 query_type,
+			     u32 command_group, u32 command_type,
+			     const void *payload, u32 payload_size)
+{
+	struct acpi_buffer in = {};
+	struct acpi_buffer out = { ACPI_ALLOCATE_BUFFER, NULL };
+	union acpi_object *obj;
+	u8 *out_buf;
+	u8 *in_buf;
+	u32 out_len;
+	u32 retc;
+	u32 sig;
+	int err;
+
+	in.length = 16 + payload_size;
+	in_buf = kzalloc(in.length, GFP_KERNEL);
+	if (!in_buf)
+		return -ENOMEM;
+
+	put_unaligned_le32(HP_OMEN_HWM_MAGIC, in_buf + 0x00);
+	put_unaligned_le32(command_group, in_buf + 0x04);
+	put_unaligned_le32(command_type, in_buf + 0x08);
+	put_unaligned_le32(payload_size, in_buf + 0x0C);
+	if (payload_size && payload)
+		memcpy(in_buf + 0x10, payload, payload_size);
+
+	in.pointer = in_buf;
+
+	mutex_lock(&state->lock);
+	state->omen_last_query_type = query_type;
+	state->omen_last_comd = command_group;
+	state->omen_last_cmdt = command_type;
+	state->omen_last_payload_len = payload_size;
+	if (payload_size && payload) {
+		memcpy(state->omen_last_payload, payload,
+		       min_t(u32, payload_size, sizeof(state->omen_last_payload)));
+	} else {
+		memset(state->omen_last_payload, 0, sizeof(state->omen_last_payload));
+	}
+	/*
+	 * The HWMC dispatcher is behind WMAA for this GUID in DSDT. Prefer
+	 * direct GUID method evaluation, and only fall back to the currently
+	 * bound wmidev path if firmware rejects the direct route.
+	 */
+	err = wmi_evaluate_method(HP_OMEN_HWM_GUID, HP_OMEN_HWM_INSTANCE,
+				  query_type, &in, &out);
+	if (ACPI_FAILURE(err))
+		err = wmidev_evaluate_method(state->wdev, HP_OMEN_HWM_INSTANCE,
+					     query_type, &in, &out);
+	if (ACPI_FAILURE(err)) {
+		state->omen_last_err = -EIO;
+		state->omen_last_retc = 0;
+		state->omen_last_reply_len = 0;
+		mutex_unlock(&state->lock);
+		kfree(in_buf);
+		kfree(out.pointer);
+		return -EIO;
+	}
+
+	obj = out.pointer;
+	if (!obj) {
+		state->omen_last_err = -EPROTO;
+		state->omen_last_retc = 0;
+		state->omen_last_reply_len = 0;
+		mutex_unlock(&state->lock);
+		kfree(in_buf);
+		kfree(out.pointer);
+		return -EPROTO;
+	}
+
+	if (obj->type == ACPI_TYPE_BUFFER && obj->buffer.length >= 8) {
+		out_buf = obj->buffer.pointer;
+		out_len = obj->buffer.length;
+		sig = get_unaligned_le32(out_buf + 0x00);
+		retc = get_unaligned_le32(out_buf + 0x04);
+
+		state->omen_last_retc = retc;
+		state->omen_last_reply_len = min_t(u32, out_len - 8,
+						   HP_OMEN_REPLY_DATA_MAX);
+		memcpy(state->omen_last_reply, out_buf + 8,
+		       state->omen_last_reply_len);
+
+		/* Signature mismatch is diagnostic only when RETC is successful. */
+		if (retc)
+			state->omen_last_err = -EIO;
+		else
+			state->omen_last_err = 0;
+
+		if (sig != HP_OMEN_HWM_REPLY_MAGIC)
+			dev_dbg(&state->wdev->dev,
+				"OMEN reply signature mismatch: 0x%08x\n", sig);
+	} else if (obj->type == ACPI_TYPE_PACKAGE && obj->package.count >= 1 &&
+		   obj->package.elements[0].type == ACPI_TYPE_INTEGER) {
+		/*
+		 * Some firmware paths return a package (e.g. {0, 0}) for GMxx.
+		 * Treat the first integer as the return code.
+		 */
+		retc = obj->package.elements[0].integer.value;
+		state->omen_last_retc = retc;
+		state->omen_last_reply_len = 0;
+		state->omen_last_err = retc ? -EIO : 0;
+	} else {
+		state->omen_last_err = -EPROTO;
+		state->omen_last_retc = 0;
+		state->omen_last_reply_len = 0;
+	}
+
+	mutex_unlock(&state->lock);
+	kfree(in_buf);
+	kfree(out.pointer);
+
+	return state->omen_last_err;
+}
 
 static bool is_raw_wmi_string(const u8 *pointer, u32 length)
 {
@@ -1318,6 +1472,238 @@ static int current_reading_show(struct seq_file *seqf, void *ignored)
 }
 DEFINE_SHOW_ATTRIBUTE(current_reading);
 
+static int omen_status_show(struct seq_file *seqf, void *ignored)
+{
+	struct hp_wmi_sensors *state = seqf->private;
+
+	if (!state->omen_8c58) {
+		seq_puts(seqf, "unsupported-board\n");
+		return 0;
+	}
+
+	seq_printf(seqf, "last_query_type=0x%x\n", state->omen_last_query_type);
+	seq_printf(seqf, "last_comd=0x%08x\n", state->omen_last_comd);
+	seq_printf(seqf, "last_cmdt=0x%08x\n", state->omen_last_cmdt);
+	if (state->omen_last_comd == HP_OMEN_HWM_COMD_GAMING) {
+		if (state->omen_last_cmdt == 0x12)
+			seq_puts(seqf, "last_cmdt_name=GM12(fan/manual)\n");
+		else if (state->omen_last_cmdt == HP_OMEN_HWM_CMD_PROFILE)
+			seq_puts(seqf, "last_cmdt_name=GM1A(thermal_profile/HPCM)\n");
+	}
+	seq_printf(seqf, "last_errno=%d\n", state->omen_last_err);
+	seq_printf(seqf, "retc=0x%08x\n", state->omen_last_retc);
+	seq_printf(seqf, "last_payload_len=%u\n", state->omen_last_payload_len);
+	if (state->omen_last_payload_len >= 2) {
+		seq_printf(seqf, "last_payload[0]=0x%02x last_payload[1]=0x%02x\n",
+			   state->omen_last_payload[0],
+			   state->omen_last_payload[1]);
+	}
+	if (state->omen_last_reply_len >= 3) {
+		seq_printf(seqf, "wtps=%u\n", state->omen_last_reply[0]);
+		seq_printf(seqf, "flags=0x%02x\n", state->omen_last_reply[1]);
+		seq_printf(seqf, "wwdt_profile=%u\n", state->omen_last_reply[2]);
+	}
+
+	return 0;
+}
+
+static int omen_status_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, omen_status_show, inode->i_private);
+}
+
+static const struct file_operations omen_status_fops = {
+	.owner = THIS_MODULE,
+	.open = omen_status_open,
+	.read = seq_read,
+	.llseek = seq_lseek,
+	.release = single_release,
+};
+
+static ssize_t omen_manual_mode_write(struct file *file,
+				      const char __user *user_buf,
+				      size_t count, loff_t *ppos)
+{
+	struct hp_wmi_sensors *state = file->private_data;
+	u8 payload[HP_OMEN_HWM_DSZI_DWORD] = { 0xFF, 0xFF, 0x00, 0x00 };
+	unsigned int enable;
+	int err;
+
+	if (*ppos)
+		return -EINVAL;
+	if (!state->omen_8c58)
+		return -EOPNOTSUPP;
+
+	err = kstrtouint_from_user(user_buf, count, 0, &enable);
+	if (err)
+		return err;
+	if (enable > 1)
+		return -EINVAL;
+
+	/* GM12: {0xFF, 0x64} enables latch, {0xFF, 0xFF} disables it. */
+	payload[1] = enable ? 0x64 : 0xFF;
+	err = hp_omen_hwmc_call(state, HP_OMEN_HWM_QUERY_WRITE,
+				HP_OMEN_HWM_COMD_GAMING, 0x12,
+				payload, sizeof(payload));
+	if (err)
+		return err;
+
+	/*
+	 * DSDT GM12 implementation (type 0x12 / WMI 20008h):
+	 * - when payload[0] != 0/1, it sets SFS1=SFS2=payload[1]
+	 * - payload {0xFF,0xFF} clears EC0.FFFS but also forces SFS1/SFS2 to 0xFF
+	 *   (max), which can keep the fans pinned even after auto resumes.
+	 *
+	 * Clear both setpoints after disabling manual mode.
+	 */
+	if (!enable) {
+		u8 reset_payload[HP_OMEN_HWM_DSZI_DWORD] = { 0x02, 0x00, 0x00, 0x00 };
+		err = hp_omen_hwmc_call(state, HP_OMEN_HWM_QUERY_WRITE,
+					HP_OMEN_HWM_COMD_GAMING, 0x12,
+					reset_payload, sizeof(reset_payload));
+		if (err)
+			return err;
+	}
+
+	*ppos += count;
+	return count;
+}
+
+static const struct file_operations omen_manual_mode_fops = {
+	.owner = THIS_MODULE,
+	.open = simple_open,
+	.write = omen_manual_mode_write,
+	.llseek = noop_llseek,
+};
+
+static ssize_t omen_fan_level_write(struct file *file,
+				    const char __user *user_buf,
+				    size_t count, loff_t *ppos)
+{
+	struct hp_wmi_sensors *state = file->private_data;
+	u8 payload[HP_OMEN_HWM_DSZI_DWORD] = { 0x02, 0x00, 0x00, 0x00 };
+	unsigned int level;
+	int err;
+
+	if (*ppos)
+		return -EINVAL;
+	if (!state->omen_8c58)
+		return -EOPNOTSUPP;
+
+	err = kstrtouint_from_user(user_buf, count, 0, &level);
+	if (err)
+		return err;
+	if (level > 100)
+		return -EINVAL;
+
+	/*
+	 * GM12 accepts selector in byte0 and value in byte1.
+	 * selector 0x02 is observed as "set both fan setpoints".
+	 */
+	payload[1] = level;
+	err = hp_omen_hwmc_call(state, HP_OMEN_HWM_QUERY_WRITE,
+				HP_OMEN_HWM_COMD_GAMING, 0x12,
+				payload, sizeof(payload));
+	if (err)
+		return err;
+
+	*ppos += count;
+	return count;
+}
+
+static const struct file_operations omen_fan_level_fops = {
+	.owner = THIS_MODULE,
+	.open = simple_open,
+	.write = omen_fan_level_write,
+	.llseek = noop_llseek,
+};
+
+static ssize_t omen_thermal_profile_write(struct file *file,
+					  const char __user *user_buf,
+					  size_t count, loff_t *ppos)
+{
+	struct hp_wmi_sensors *state = file->private_data;
+	static const u8 hpcm_map[] = { 0x04, 0x01, 0x02, 0x08, 0x10, 0x20 };
+	u8 payload[HP_OMEN_HWM_DSZI_DWORD] = { 0x00, 0x00, 0x00, 0x00 };
+	unsigned int profile;
+	int err;
+
+	if (*ppos)
+		return -EINVAL;
+	if (!state->omen_8c58)
+		return -EOPNOTSUPP;
+
+	err = kstrtouint_from_user(user_buf, count, 0, &profile);
+	if (err)
+		return err;
+	if (profile >= ARRAY_SIZE(hpcm_map))
+		return -EINVAL;
+
+	/* GM1A payload: byte1 carries HPCM profile value. */
+	payload[1] = hpcm_map[profile];
+	err = hp_omen_hwmc_call(state, HP_OMEN_HWM_QUERY_WRITE,
+				HP_OMEN_HWM_COMD_GAMING,
+				HP_OMEN_HWM_CMD_PROFILE,
+				payload, sizeof(payload));
+	if (err)
+		return err;
+
+	*ppos += count;
+	return count;
+}
+
+static const struct file_operations omen_thermal_profile_fops = {
+	.owner = THIS_MODULE,
+	.open = simple_open,
+	.write = omen_thermal_profile_write,
+	.llseek = noop_llseek,
+};
+
+static ssize_t omen_thermal_profile_stps_write(struct file *file,
+					       const char __user *user_buf,
+					       size_t count, loff_t *ppos)
+{
+	struct hp_wmi_sensors *state = file->private_data;
+	static const u8 hpcm_map[] = { 0x04, 0x01, 0x02, 0x08, 0x10, 0x20 };
+	u8 payload[HP_OMEN_HWM_DSZI_DWORD] = { 0x00, 0x00, 0x00, 0x00 };
+	unsigned int profile;
+	int err;
+
+	if (*ppos)
+		return -EINVAL;
+	if (!state->omen_8c58)
+		return -EOPNOTSUPP;
+
+	err = kstrtouint_from_user(user_buf, count, 0, &profile);
+	if (err)
+		return err;
+	if (profile > 5)
+		return -EINVAL;
+
+	/*
+	 * The DSDT HWMC dispatcher path for CMDT=0x4C appears unsupported on
+	 * this board (retc=0x03/0x04). GM1A correctly writes EC0.HPCM with the
+	 * same profile encoding, so fall back to the working GM1A path.
+	 */
+	payload[1] = hpcm_map[profile];
+	err = hp_omen_hwmc_call(state, HP_OMEN_HWM_QUERY_WRITE,
+				HP_OMEN_HWM_COMD_GAMING,
+				HP_OMEN_HWM_CMD_PROFILE,
+				payload, sizeof(payload));
+	if (err)
+		return err;
+
+	*ppos += count;
+	return count;
+}
+
+static const struct file_operations omen_thermal_profile_stps_fops = {
+	.owner = THIS_MODULE,
+	.open = simple_open,
+	.write = omen_thermal_profile_stps_write,
+	.llseek = noop_llseek,
+};
+
 /* hp_wmi_devm_debugfs_remove - devm callback for debugfs cleanup */
 static void hp_wmi_devm_debugfs_remove(void *res)
 {
@@ -1325,7 +1711,8 @@ static void hp_wmi_devm_debugfs_remove(void *res)
 }
 
 /* hp_wmi_debugfs_init - create and populate debugfs directory tree */
-static void hp_wmi_debugfs_init(struct device *dev, struct hp_wmi_info *info,
+static void hp_wmi_debugfs_init(struct hp_wmi_sensors *state,
+				struct device *dev, struct hp_wmi_info *info,
 				struct hp_wmi_platform_events *pevents,
 				u8 icount, u8 pcount, bool is_new)
 {
@@ -1333,6 +1720,7 @@ static void hp_wmi_debugfs_init(struct device *dev, struct hp_wmi_info *info,
 	char buf[HP_WMI_MAX_STR_SIZE];
 	struct dentry *debugfs;
 	struct dentry *entries;
+	struct dentry *experimental;
 	struct dentry *dir;
 	int err;
 	u8 i;
@@ -1393,6 +1781,22 @@ static void hp_wmi_debugfs_init(struct device *dev, struct hp_wmi_info *info,
 		if (is_new)
 			debugfs_create_u32("rate_units", 0444, dir,
 					   &nsensor->rate_units);
+	}
+
+	if (state->omen_8c58) {
+		experimental = debugfs_create_dir("omen_8c58", debugfs);
+		debugfs_create_file("status", 0444, experimental, state,
+				    &omen_status_fops);
+		debugfs_create_file("manual_mode", 0200, experimental, state,
+				    &omen_manual_mode_fops);
+		debugfs_create_file("fan_level", 0200, experimental, state,
+				    &omen_fan_level_fops);
+		debugfs_create_file("thermal_profile", 0200, experimental, state,
+				    &omen_thermal_profile_fops);
+		debugfs_create_file("thermal_profile_stps", 0200, experimental,
+				    state, &omen_thermal_profile_stps_fops);
+		debugfs_create_file("thermal_profile_hpcm", 0200, experimental,
+				    state, &omen_thermal_profile_stps_fops);
 	}
 
 	if (!pcount)
@@ -1611,16 +2015,14 @@ static void hp_wmi_devm_notify_remove(void *ignored)
 }
 
 /* hp_wmi_notify - WMI event notification handler */
-static void hp_wmi_notify(u32 value, void *context)
+static void hp_wmi_notify(union acpi_object *wobj, void *context)
 {
 	struct hp_wmi_info *temp_info[HP_WMI_MAX_INSTANCES] = {};
-	struct acpi_buffer out = { ACPI_ALLOCATE_BUFFER, NULL };
 	struct hp_wmi_sensors *state = context;
 	struct device *dev = &state->wdev->dev;
 	struct hp_wmi_event event = {};
 	struct hp_wmi_info *fan_info;
-	union acpi_object *wobj;
-	acpi_status err;
+	int err;
 	int event_type;
 	u8 count;
 
@@ -1646,11 +2048,6 @@ static void hp_wmi_notify(u32 value, void *context)
 
 	mutex_lock(&state->lock);
 
-	err = wmi_get_event_data(value, &out);
-	if (ACPI_FAILURE(err))
-		goto out_unlock;
-
-	wobj = out.pointer;
 	if (!wobj)
 		goto out_unlock;
 
@@ -1683,8 +2080,6 @@ static void hp_wmi_notify(u32 value, void *context)
 	}
 
 out_free_wobj:
-	kfree(wobj);
-
 	devm_kfree(dev, event.name);
 	devm_kfree(dev, event.description);
 
@@ -2026,13 +2421,13 @@ static int hp_wmi_sensors_init(struct hp_wmi_sensors *state)
 	struct hp_wmi_info *connected[HP_WMI_MAX_INSTANCES];
 	struct hp_wmi_platform_events *pevents = NULL;
 	struct device *dev = &state->wdev->dev;
-	struct hp_wmi_info *info;
+	struct hp_wmi_info *info = NULL;
 	struct device *hwdev;
 	bool has_events;
-	bool is_new;
-	u8 icount;
+	bool is_new = false;
+	u8 icount = 0;
 	u8 pcount;
-	u8 count;
+	u8 count = 0;
 	int err;
 
 	err = init_platform_events(dev, &pevents, &pcount);
@@ -2041,11 +2436,14 @@ static int hp_wmi_sensors_init(struct hp_wmi_sensors *state)
 
 	err = init_numeric_sensors(state, connected, &info,
 				   &icount, &count, &is_new);
-	if (err)
+	if (err && !(err == -ENODATA && state->omen_8c58))
 		return err;
+	if (err == -ENODATA && state->omen_8c58)
+		dev_info(dev, "No numeric sensor instances; enabling OMEN control-only mode\n");
 
 	if (IS_ENABLED(CONFIG_DEBUG_FS))
-		hp_wmi_debugfs_init(dev, info, pevents, icount, pcount, is_new);
+		hp_wmi_debugfs_init(state, dev, info, pevents, icount, pcount,
+				    is_new);
 
 	if (!count)
 		return 0;	/* No connected sensors; debugfs only. */
@@ -2069,13 +2467,26 @@ static int hp_wmi_sensors_init(struct hp_wmi_sensors *state)
 static int hp_wmi_sensors_probe(struct wmi_device *wdev, const void *context)
 {
 	struct device *dev = &wdev->dev;
+	const enum hp_wmi_probe_kind *probe_kind = context;
 	struct hp_wmi_sensors *state;
+	bool omen_fallback = probe_kind &&
+			     *probe_kind == HP_WMI_PROBE_OMEN_FALLBACK;
 
 	state = devm_kzalloc(dev, sizeof(*state), GFP_KERNEL);
 	if (!state)
 		return -ENOMEM;
 
 	state->wdev = wdev;
+	state->omen_8c58 = dmi_match(DMI_BOARD_NAME, HP_OMEN_BOARD_ID_8C58) &&
+			   wmi_has_guid(HP_OMEN_HWM_GUID) &&
+			   wmi_has_guid(HP_OMEN_GAMING_GUID);
+
+	/*
+	 * Bind the OMEN GUID only as a fallback path for 8C58 systems where
+	 * the standard numeric-sensor GUID has zero instances.
+	 */
+	if (omen_fallback && !state->omen_8c58)
+		return -ENODEV;
 
 	mutex_init(&state->lock);
 
@@ -2085,7 +2496,8 @@ static int hp_wmi_sensors_probe(struct wmi_device *wdev, const void *context)
 }
 
 static const struct wmi_device_id hp_wmi_sensors_id_table[] = {
-	{ HP_WMI_NUMERIC_SENSOR_GUID, NULL },
+	{ HP_WMI_NUMERIC_SENSOR_GUID, &hp_wmi_probe_numeric },
+	{ HP_OMEN_GAMING_GUID, &hp_wmi_probe_omen_fallback },
 	{},
 };
 
